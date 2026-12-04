@@ -18,7 +18,35 @@ build:
       # build main app and generate license data
       # upstream ref: https://github.com/opencontainers/umoci/blob/main/Makefile
       - ^make docs
-      - let commit_hash = (http get https://api.github.com/repos/opencontainers/umoci/commits/v${{ version }}).sha
+      # Resolve the commit SHA that the version tag points to via `git ls-remote`:
+      # git's smart HTTP transport on github.com is not subject to the GitHub REST
+      # API's unauthenticated per-IP rate limit (60/h) that makes api.github.com
+      # calls from CI runners fail intermittently with 403. Both the tag ref and
+      # its peeled "^{}" form are requested so that this works for annotated tags
+      # (tag object -> commit) and lightweight tags (ref already is the commit).
+      - |
+        def get-commit-hash [
+            url: string
+            tag: string
+            delays: list<duration> = [5sec 15sec 30sec 1min 3min]
+        ] {
+            for $delay in $delays {
+                let result = (
+                    do { ^git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=30 ls-remote $url $tag $'($tag)^{}' } | complete
+                )
+                if ($result.exit_code == 0) and ($result.stdout | is-not-empty) {
+                    return ($result.stdout
+                        | lines
+                        | split column "\t" sha ref
+                        | where ref ends-with "^{}"
+                        | get -o 0.sha
+                        | default ($result.stdout | lines | split column "\t" sha ref | get -o 0.sha))
+                }
+                sleep $delay
+            }
+            error make {msg: $'could not resolve the commit SHA for tag ($tag) at ($url) after ($delays | length) attempts'}
+        }
+        let commit_hash = (get-commit-hash https://github.com/opencontainers/umoci $'refs/tags/v${{ version }}')
       - ^go build
         -o=($prefix)/bin/
         -v
